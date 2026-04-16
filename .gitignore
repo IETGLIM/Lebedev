@@ -1,0 +1,112 @@
+# ============================================================
+# LebedevZai Heritage Restore - Git Ignore
+# ============================================================
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+build/
+develop-eggs/
+dist/
+downloads/
+eggs/
+.eggs/
+lib/
+lib64/
+parts/
+sdist/
+var/
+wheels/
+*.egg-info/
+.installed.cfg
+*.egg
+
+# Virtual environments
+venv/
+ENV/
+env/
+.venv/
+
+# IDE
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+.project
+.pydevproject
+.settings/
+
+# PyInstaller
+*.manifest
+*.spec.bak
+build/
+dist/
+
+# ONNX Models (too large for git)
+models/*.onnx
+models/**/*.onnx
+models/*.pth
+models/**/*.pth
+models/*.pt
+models/**/*.pt
+models/*.bin
+models/**/*.bin
+
+# Keep directory structure
+!models/*/
+!models/**/
+!.gitkeep
+
+# Logs
+*.log
+logs/
+
+# OS files
+.DS_Store
+.DS_Store?
+._*
+.Spotlight-V100
+.Trashes
+ehthumbs.db
+Thumbs.db
+desktop.ini
+
+# Test files
+test_images/
+test_output/
+*.test.jpg
+*.test.png
+
+# Temporary files
+tmp/
+temp/
+*.tmp
+*.bak
+*.backup
+
+# Локальные архивы / дистрибутивы (не коммитить в репозиторий)
+*.zip
+
+# Config overrides
+config/local.json
+.env
+.env.local
+
+# Coverage
+htmlcov/
+.coverage
+.coverage.*
+.cache
+nosetests.xml
+coverage.xml
+*.cover
+
+# Jupyter
+.ipynb_checkpoints/
+
+# MyPy
+.mypy_cache/

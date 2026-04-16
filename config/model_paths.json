@@ -1,0 +1,34 @@
+{
+    "models": {
+        "gfpgan_1.4": "models/gfpgan/GFPGAN_1.4.onnx",
+        "codeformer": "models/codeformer/codeformer.onnx",
+        "ddcolor": "models/ddcolor/ddcolor.onnx",
+        "deoldify": "models/deoldify/deoldify.onnx",
+        "realesrgan_x2": "models/realesrgan/RealESRGAN_x2plus.onnx",
+        "realesrgan_x4": "models/realesrgan/RealESRGAN_x4plus.onnx",
+        "face_detector": "models/detection/scrfd_10g.onnx",
+        "landmarks": "models/detection/2d106det.onnx"
+    },
+    "model_urls": {
+        "gfpgan_1.4": "https://github.com/TencentARC/GFPGAN/releases",
+        "codeformer": "https://github.com/sczhou/CodeFormer/releases",
+        "ddcolor": "https://github.com/piddnad/DDColor/releases",
+        "deoldify": "https://github.com/jantic/DeOldify",
+        "realesrgan_x2": "https://github.com/xinntao/Real-ESRGAN/releases",
+        "realesrgan_x4": "https://github.com/xinntao/Real-ESRGAN/releases",
+        "face_detector": "https://github.com/deepinsight/insightface/tree/master/python-package",
+        "landmarks": "https://github.com/deepinsight/insightface/tree/master/python-package"
+    },
+    "settings": {
+        "default_face_mode": "hybrid_balanced",
+        "default_colorization_mode": "ddcolor",
+        "default_sr_scale": 2,
+        "max_image_size": 4096,
+        "tile_size": 1024,
+        "overlap": 72
+    },
+    "gpu": {
+        "cuda_version": "11.8",
+        "recommended_memory": 4096
+    }
+}

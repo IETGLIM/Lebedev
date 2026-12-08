@@ -2203,6 +2203,13 @@ class ImageProcessor:
         if not faces:
             return image
 
+        # FaceRestorer models must be loaded explicitly before inference.
+        # Previously this loader existed but was never called by the pipeline,
+        # so detected faces could silently pass through unchanged.
+        if not self.face_restorer.load_models():
+            logger.warning("Модели восстановления лиц недоступны; сохраняю оригинальные лица")
+            return image
+
         result = image.copy()
 
         for face in faces:
@@ -2833,6 +2840,7 @@ class HeritageRestoreApp:
 
     def _update_config(self):
         """Обновление конфигурации из UI"""
+        previous_use_gpu = self.config.use_gpu
         # Face restoration
         mode_map = {
             "hybrid_balanced": FaceRestorationMode.HYBRID_BALANCED,
@@ -2872,6 +2880,12 @@ class HeritageRestoreApp:
         self.config.use_gpu = self.gpu_var.get()
         self.config.archival_max_quality = self.archival_max_var.get()
         self.config.auto_vision_touchup = self.auto_vision_var.get()
+
+        # ImageProcessor components retain their own ONNX session references.
+        # Recreate them when CPU/GPU selection changes so every component asks
+        # ModelManager for a session bound to the selected provider.
+        if self.processor is not None and previous_use_gpu != self.config.use_gpu:
+            self.processor = ImageProcessor(self.config)
 
     # === Обработчики файлов ===
 

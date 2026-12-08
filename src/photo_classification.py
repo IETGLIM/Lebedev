@@ -1,20 +1,36 @@
-"""Conservative colour-type classification for scanned archival photographs.
+"""Colour classification for scanned archival photographs.
 
-Input must be an RGB uint8 NumPy array. The classifier deliberately treats a
-uniform old-paper/sepia cast as monochrome so colourization backends can run.
+Inspired by the luminance-binned residual-chroma analysis documented in
+eman003/pixelift (MIT). This module is an independent OpenCV/NumPy implementation.
 """
 from __future__ import annotations
 
 import cv2
 import numpy as np
 
+LUMA = np.asarray((0.299, 0.587, 0.114), dtype=np.float32)
+ANALYSIS_SIDE = 768
+MONO_THRESHOLD = 3.5
+
+
+def _smooth(plane: np.ndarray, radius: int = 2) -> np.ndarray:
+    """Small box filter used to suppress pixel-level scan/grain noise."""
+    kernel = radius * 2 + 1
+    return cv2.boxFilter(
+        plane.astype(np.float32),
+        ddepth=-1,
+        ksize=(kernel, kernel),
+        normalize=True,
+        borderType=cv2.BORDER_REPLICATE,
+    )
+
 
 def classify_photo_color(image_rgb: np.ndarray) -> str:
     """Return grayscale, sepia, faded_color, color or unknown.
 
-    The decision uses both global chroma and its spatial variation. A simple
-    mean RGB-channel-difference test incorrectly labels uniformly toned sepia
-    prints as colour photographs.
+    A single paper/chemical tint varies mainly with luminance. Real photograph
+    colour leaves spatial chroma after predicting the expected tint at each
+    luminance level. This avoids the RGB-difference failure on sepia prints.
     """
     if image_rgb is None or not isinstance(image_rgb, np.ndarray):
         return "unknown"
@@ -27,44 +43,42 @@ def classify_photo_color(image_rgb: np.ndarray) -> str:
     if rgb.dtype != np.uint8:
         rgb = np.clip(rgb, 0, 255).astype(np.uint8)
 
-    h, w = rgb.shape[:2]
-    scale = min(1.0, 512.0 / float(max(h, w)))
+    height, width = rgb.shape[:2]
+    scale = min(1.0, ANALYSIS_SIDE / float(max(height, width)))
     if scale < 1.0:
         rgb = cv2.resize(
             rgb,
-            (max(1, int(w * scale)), max(1, int(h * scale))),
+            (max(1, int(width * scale)), max(1, int(height * scale))),
             interpolation=cv2.INTER_AREA,
         )
 
+    pixels = rgb.astype(np.float32)
+    luma = pixels @ LUMA
+    # Chroma residuals (blue-yellow and red-cyan directions).
+    cb = _smooth(pixels[:, :, 2] - luma)
+    cr = _smooth(pixels[:, :, 0] - luma)
+
+    bins = np.clip((luma / 256.0 * 32.0).astype(np.int32), 0, 31).ravel()
+    counts = np.bincount(bins, minlength=32).astype(np.float32)
+    mean_cb = np.bincount(bins, weights=cb.ravel(), minlength=32) / np.maximum(counts, 1.0)
+    mean_cr = np.bincount(bins, weights=cr.ravel(), minlength=32) / np.maximum(counts, 1.0)
+
+    residual_cb = cb.ravel() - mean_cb[bins]
+    residual_cr = cr.ravel() - mean_cr[bins]
+    residual_chroma = np.hypot(residual_cb, residual_cr)
+
+    # Ignore the most colourful 1% of pixels: stains, ink marks and scan fringes
+    # should not turn an otherwise monochrome print into a colour photograph.
+    keep_count = max(1, int(residual_chroma.size * 0.99))
+    colorfulness = float(np.mean(np.partition(residual_chroma, keep_count - 1)[:keep_count]))
+    tint_strength = float(np.mean(np.hypot(cb, cr)))
+
+    if colorfulness < MONO_THRESHOLD:
+        return "sepia" if tint_strength > 2.0 else "grayscale"
+
     hsv = cv2.cvtColor(rgb, cv2.COLOR_RGB2HSV)
-    lab = cv2.cvtColor(rgb, cv2.COLOR_RGB2LAB).astype(np.float32)
-    saturation = hsv[:, :, 1].astype(np.float32)
-    a = lab[:, :, 1]
-    b = lab[:, :, 2]
-
-    sat_mean = float(np.mean(saturation))
-    sat_p90 = float(np.percentile(saturation, 90))
-    a_spread = float(np.std(a))
-    b_spread = float(np.std(b))
-    b_bias = float(np.median(b) - 128.0)
-
-    # True neutral monochrome scans (allowing small codec/scan noise).
-    if sat_mean < 8.0 and sat_p90 < 20.0:
-        return "grayscale"
-
-    # Sepia/chemical ageing is usually a nearly uniform warm chroma offset:
-    # high average saturation can coexist with very low spatial a/b variation.
-    if (
-        a_spread < 7.0
-        and b_spread < 10.0
-        and abs(b_bias) >= 4.0
-        and sat_mean >= 12.0
-    ):
-        return "sepia"
-
-    # Low-saturation but spatially varying chroma is more likely faded colour
-    # than a uniformly tinted monochrome print.
-    if float(np.median(saturation)) < 42.0 and sat_p90 < 115.0:
+    saturation = hsv[:, :, 1]
+    if float(np.median(saturation)) < 42.0 and float(np.percentile(saturation, 90)) < 115.0:
         return "faded_color"
     return "color"
 

@@ -23,6 +23,8 @@ import numpy as np
 import onnxruntime as ort
 from pathlib import Path
 from typing import Optional, Tuple, List, Dict, Any, Callable
+
+from photo_classification import classify_photo_color
 from dataclasses import dataclass, field
 from enum import Enum, auto
 import threading
@@ -148,7 +150,7 @@ class ProcessingConfig:
     sr_model: str = "RealESRGAN_x2plus"
 
     # Defect removal
-    scratch_removal_strength: float = 0.5
+    scratch_removal_strength: float = 0.0
     denoise_strength: float = 0.3
     # Рваные края, кракелюр, крупные «белые дыры», сильное зерно (как старые снимки)
     heavy_damage_restore: bool = False
@@ -158,7 +160,7 @@ class ProcessingConfig:
     # спектральное подавление сетки, агрессивнее NLM (больше RAM/времени, лучше чем «быстрые» онлайн-сжатия)
     archival_max_quality: bool = False
     # Автооценка (OpenCV) и точечная ретушь до основного конвейера
-    auto_vision_touchup: bool = True
+    auto_vision_touchup: bool = False
 
     # Post-processing
     sharpen_strength: float = 0.3
@@ -180,11 +182,15 @@ class ProcessingConfig:
         self.heavy_damage_restore = True
         self.halftone_moire_reduce = False
         self.archival_max_quality = True
-        self.scratch_removal_strength = 0.64
-        self.denoise_strength = 0.46
-        self.face_restoration_mode = FaceRestorationMode.HYBRID_CODEFORMER_BIAS
-        self.face_restoration_strength = 0.74
-        self.codeformer_fidelity = 0.86
+        # Conservative defaults: avoid broad heuristic repainting on family archives.
+        # Do not let an unvalidated heuristic repaint family-photo detail.
+        # Enable scratch removal only after the dedicated learned detector is integrated.
+        self.scratch_removal_strength = 0.0
+        self.denoise_strength = 0.22
+        self.face_restoration_mode = FaceRestorationMode.CODEFORMER_ONLY
+        self.face_restoration_strength = 0.48
+        self.codeformer_fidelity = 0.88
+        self.auto_vision_touchup = False
         self.colorization_mode = ColorizationMode.DDCOLOR
         self.colorization_strength = 0.76
         self.saturation_boost = 1.06
@@ -225,6 +231,7 @@ class ModelManager:
 
     _instance = None
     _models: Dict[str, ort.InferenceSession] = {}
+    _model_providers: Dict[str, Tuple[str, ...]] = {}
     _model_paths: Dict[str, str] = {}
 
     # Пути к моделям по умолчанию
@@ -312,8 +319,14 @@ class ModelManager:
 
     def load_model(self, model_name: str, use_gpu: bool = True) -> Optional[ort.InferenceSession]:
         """Загрузить модель по имени"""
-        if model_name in self._models:
+        providers = self.get_providers(use_gpu)
+        cached_providers = self._model_providers.get(model_name)
+        if model_name in self._models and cached_providers == tuple(providers):
             return self._models[model_name]
+        if model_name in self._models:
+            # Recreate the session if the user switched CPU/GPU providers.
+            self._models.pop(model_name, None)
+            self._model_providers.pop(model_name, None)
 
         model_path = self._model_paths.get(model_name)
         if not model_path:
@@ -325,14 +338,14 @@ class ModelManager:
             return None
 
         try:
-            providers = self.get_providers(use_gpu)
             session = ort.InferenceSession(
                 model_path,
                 providers=providers,
                 sess_options=self._get_session_options()
             )
             self._models[model_name] = session
-            logger.info(f"Модель {model_name} загружена успешно")
+            self._model_providers[model_name] = tuple(providers)
+            logger.info(f"Модель {model_name} загружена успешно ({providers[0]})")
             return session
         except Exception as e:
             logger.error(f"Ошибка загрузки модели {model_name}: {e}")
@@ -349,18 +362,22 @@ class ModelManager:
             n = max(1, os.cpu_count() or 8)
         n = min(n, 32)
         options.intra_op_num_threads = n
-        options.inter_op_num_threads = n
+        # A high inter-op count rarely helps these single-image ONNX graphs and
+        # can oversubscribe older CPUs; keep graph-level parallelism conservative.
+        options.inter_op_num_threads = 1
         return options
 
     def unload_model(self, model_name: str):
         """Выгрузить модель из памяти"""
         if model_name in self._models:
             del self._models[model_name]
+            self._model_providers.pop(model_name, None)
             logger.info(f"Модель {model_name} выгружена")
 
     def unload_all(self):
         """Выгрузить все модели"""
         self._models.clear()
+        self._model_providers.clear()
         logger.info("Все модели выгружены")
 
     def reload_paths(self) -> None:
@@ -928,8 +945,20 @@ class FaceRestorer:
         output = (output * 0.5 + 0.5) * 255
         output = np.clip(output, 0, 255).astype(np.uint8)
 
-        # Resize к оригинальному размеру
-        return cv2.resize(output, (original_shape[1], original_shape[0]))
+        # Remove the padding added by _prepare_face_input before restoring the
+        # original aspect ratio. Resizing the entire padded square stretched
+        # non-square faces and introduced black-edge contamination.
+        h, w = original_shape[:2]
+        out_h, out_w = output.shape[:2]
+        scale = min(out_h / float(max(1, h)), out_w / float(max(1, w)))
+        new_h = max(1, min(out_h, int(h * scale)))
+        new_w = max(1, min(out_w, int(w * scale)))
+        pad_top = max(0, (out_h - new_h) // 2)
+        pad_left = max(0, (out_w - new_w) // 2)
+        content = output[pad_top:pad_top + new_h, pad_left:pad_left + new_w]
+        if content.size == 0:
+            return cv2.resize(output, (w, h), interpolation=cv2.INTER_CUBIC)
+        return cv2.resize(content, (w, h), interpolation=cv2.INTER_CUBIC)
 
     @staticmethod
     def _blend_images(
@@ -1031,15 +1060,9 @@ class Colorizer:
         if len(image.shape) == 2:
             return True
 
-        # Вычисляем разницу между каналами
-        r, g, b = image[:, :, 0], image[:, :, 1], image[:, :, 2]
-        diff_rg = np.abs(r.astype(float) - g.astype(float))
-        diff_rb = np.abs(r.astype(float) - b.astype(float))
-        diff_gb = np.abs(g.astype(float) - b.astype(float))
-
-        mean_diff = (diff_rg.mean() + diff_rb.mean() + diff_gb.mean()) / 3
-
-        return mean_diff < threshold * 255
+        # A uniform sepia cast can create a large RGB channel difference even
+        # when the photograph contains no real colour information.
+        return classify_photo_color(image) in ("grayscale", "sepia")
 
     def _prepare_input(self, image: np.ndarray, target_size: int = 512) -> np.ndarray:
         """Подготовка входа для модели"""
@@ -1113,12 +1136,16 @@ class Colorizer:
         strength: float
     ) -> np.ndarray:
         """Смешивание с оригиналом"""
-        # Создаём ч/б версию оригинала
-        gray = cv2.cvtColor(original, cv2.COLOR_RGB2GRAY)
-        gray_rgb = cv2.cvtColor(gray, cv2.COLOR_GRAY2RGB)
+        # Preserve the archival warm cast when the source is sepia; use a
+        # neutral luminance base only for genuinely monochrome photographs.
+        if classify_photo_color(original) == "sepia":
+            base = original
+        else:
+            gray = cv2.cvtColor(original, cv2.COLOR_RGB2GRAY)
+            base = cv2.cvtColor(gray, cv2.COLOR_GRAY2RGB)
 
         return cv2.addWeighted(
-            gray_rgb, 1 - strength,
+            base, 1 - strength,
             colorized, strength,
             0
         )
@@ -1482,67 +1509,180 @@ class DefectRemover:
         extended_lines: bool = False
     ) -> np.ndarray:
         """
-        Автоматическое удаление царапин.
+        Conservative scratch detection with side-surface and density checks.
 
-        Args:
-            image: Входное изображение
-            strength: Сила удаления (0-1)
-            extended_lines: доп. маски (тёмные трещины, вертикальные/горизонтальные швы)
-
-        Returns:
-            Обработанное изображение
+        The design is informed by the sparse, multi-directional detector in
+        eman003/pixelift (MIT). This OpenCV implementation is adapted for the
+        existing RGB uint8 pipeline and intentionally favours precision over recall.
         """
-        gray = cv2.cvtColor(image, cv2.COLOR_RGB2GRAY)
+        if strength <= 0.02:
+            return image
 
-        gradient = cv2.morphologyEx(gray, cv2.MORPH_GRADIENT, self.scratch_kernel)
-        _, mask = cv2.threshold(gradient, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+        gray = cv2.cvtColor(image, cv2.COLOR_RGB2GRAY).astype(np.float32) / 255.0
+        h, w = gray.shape
+        min_dim = min(h, w)
+        t = float(np.clip(strength, 0.0, 1.0))
+        resolution = min(4.0, max(1.0, max(h, w) / 2000.0))
 
-        if extended_lines:
-            bh_k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
-            blackhat = cv2.morphologyEx(gray, cv2.MORPH_CLOSE, bh_k) - gray
-            _, m_bh = cv2.threshold(blackhat, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+        line_width = max(3, int(round((3.0 + 4.0 * t) * resolution)))
+        if line_width % 2 == 0:
+            line_width += 1
+        line_length = max(4 * line_width, int(17 * resolution))
+        if line_length % 2 == 0:
+            line_length += 1
 
-            lv = cv2.getStructuringElement(cv2.MORPH_RECT, (1, 15))
-            lh = cv2.getStructuringElement(cv2.MORPH_RECT, (15, 1))
-            th_v = cv2.morphologyEx(gray, cv2.MORPH_TOPHAT, lv)
-            th_h = cv2.morphologyEx(gray, cv2.MORPH_TOPHAT, lh)
-            tv = float(th_v.max()) or 1.0
-            thmx = float(th_h.max()) or 1.0
-            _, mv = cv2.threshold(th_v, max(8.0, 0.22 * tv), 255, cv2.THRESH_BINARY)
-            _, mh = cv2.threshold(th_h, max(8.0, 0.22 * thmx), 255, cv2.THRESH_BINARY)
-            mask = cv2.bitwise_or(mask, m_bh)
-            mask = cv2.bitwise_or(mask, mv)
-            mask = cv2.bitwise_or(mask, mh)
+        square = cv2.getStructuringElement(
+            cv2.MORPH_RECT, (line_width, line_width)
+        )
+        opened = cv2.morphologyEx(gray, cv2.MORPH_OPEN, square)
+        closed = cv2.morphologyEx(gray, cv2.MORPH_CLOSE, square)
 
-        kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2, 2))
-        mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, kernel)
-        mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, kernel)
+        angles = (0.0, 22.5, 45.0, 67.5, 90.0, 112.5, 135.0, 157.5)
+        openings = []
+        closings = []
+        side_differences = []
 
-        inpaint_radius = int(3 + strength * 6)
-        if extended_lines:
-            inpaint_radius = min(28, inpaint_radius + 7)
+        for angle in angles:
+            kernel_size = line_length + line_width + 2
+            if kernel_size % 2 == 0:
+                kernel_size += 1
+            kernel = np.zeros((kernel_size, kernel_size), dtype=np.uint8)
+            center = kernel_size // 2
+            half = (line_length - 1) / 2.0
+            radians = np.deg2rad(angle)
+            dx = np.cos(radians) * half
+            dy = -np.sin(radians) * half
+            p1 = (int(round(center - dx)), int(round(center - dy)))
+            p2 = (int(round(center + dx)), int(round(center + dy)))
+            cv2.line(kernel, p1, p2, 1, thickness=line_width)
 
-        method = cv2.INPAINT_NS if extended_lines else cv2.INPAINT_TELEA
-        result = cv2.inpaint(image, mask, inpaint_radius, method)
+            openings.append(cv2.morphologyEx(gray, cv2.MORPH_OPEN, kernel))
+            closings.append(cv2.morphologyEx(gray, cv2.MORPH_CLOSE, kernel))
 
-        if extended_lines and strength > 0.45:
-            result2 = cv2.inpaint(result, mask, max(3, inpaint_radius // 2), cv2.INPAINT_TELEA)
-            result = cv2.addWeighted(result, 0.55, result2, 0.45, 0)
+            # A scratch lies on a locally continuous surface: the luminance
+            # on opposite sides of the candidate line should be similar.
+            normal_dx = int(round(line_width * np.sin(radians)))
+            normal_dy = int(round(line_width * np.cos(radians)))
+            transform_plus = np.float32(
+                [[1, 0, normal_dx], [0, 1, normal_dy]]
+            )
+            transform_minus = np.float32(
+                [[1, 0, -normal_dx], [0, 1, -normal_dy]]
+            )
+            plus = cv2.warpAffine(
+                gray, transform_plus, (w, h), flags=cv2.INTER_NEAREST,
+                borderMode=cv2.BORDER_REPLICATE
+            )
+            minus = cv2.warpAffine(
+                gray, transform_minus, (w, h), flags=cv2.INTER_NEAREST,
+                borderMode=cv2.BORDER_REPLICATE
+            )
+            side_differences.append(np.abs(plus - minus))
 
-        return cv2.addWeighted(image, 1 - strength, result, strength, 0)
+        opening_stack = np.stack(openings, axis=0)
+        closing_stack = np.stack(closings, axis=0)
+        side_stack = np.stack(side_differences, axis=0)
+        best_opening = np.argmax(opening_stack, axis=0)
+        best_closing = np.argmin(closing_stack, axis=0)
+
+        bright = np.maximum(
+            0.0,
+            np.minimum(gray - opened, np.max(opening_stack, axis=0) - opened)
+        )
+        dark = np.maximum(
+            0.0,
+            np.minimum(closed - gray, closed - np.min(closing_stack, axis=0))
+        )
+        bright_sides = np.take_along_axis(
+            side_stack, best_opening[np.newaxis, :, :], axis=0
+        )[0]
+        dark_sides = np.take_along_axis(
+            side_stack, best_closing[np.newaxis, :, :], axis=0
+        )[0]
+        bright = np.where(bright_sides < 0.5 * bright + 0.02, bright, 0.0)
+        dark = np.where(dark_sides < 0.5 * dark + 0.02, dark, 0.0)
+
+        laplacian = cv2.Laplacian(gray, cv2.CV_32F)
+        noise = float(np.median(np.abs(laplacian))) * 1.4826 / 6.0
+        bright_threshold = max(0.18 - 0.12 * t, (8.0 - 4.0 * t) * noise)
+        # Dark lines are more likely to be real edges (hair, seams, branches),
+        # so they require a higher contrast threshold.
+        dark_threshold = max(0.32 - 0.20 * t, 8.0 * noise)
+
+        strong = (bright > bright_threshold) | (dark > dark_threshold)
+        weak = (bright > bright_threshold * 0.5) | (dark > dark_threshold * 0.5)
+        if not np.any(strong) or not np.any(weak):
+            return image
+
+        count, labels, _, _ = cv2.connectedComponentsWithStats(
+            weak.astype(np.uint8), connectivity=8
+        )
+        strong_labels = np.unique(labels[strong])
+        strong_labels = strong_labels[strong_labels > 0]
+        if strong_labels.size == 0:
+            return image
+        connected_to_strong = np.isin(labels, strong_labels)
+
+        density_size = max(31, min(81, 2 * line_length + 1))
+        if density_size % 2 == 0:
+            density_size += 1
+        density = cv2.boxFilter(
+            connected_to_strong.astype(np.float32),
+            ddepth=-1,
+            ksize=(density_size, density_size),
+            normalize=True,
+            borderType=cv2.BORDER_REPLICATE,
+        )
+        mask = (connected_to_strong & (density <= 0.15)).astype(np.uint8) * 255
+
+        fraction = float(np.count_nonzero(mask)) / float(max(1, h * w))
+        if fraction <= 0.000002 or fraction > 0.01:
+            return image
+
+        mask = cv2.dilate(
+            mask,
+            cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3)),
+            iterations=1,
+        )
+        radius = max(2, min(9, int(round(line_width / 2.0)) + 1))
+        repaired = cv2.inpaint(image, mask, radius, cv2.INPAINT_TELEA)
+        blend = min(0.42, t * 0.65)
+        return cv2.addWeighted(image, 1.0 - blend, repaired, blend, 0)
 
     def remove_dust_and_spots(
         self,
         image: np.ndarray,
         strength: float = 0.3
     ) -> np.ndarray:
-        """Удаление пыли и мелких пятен"""
-        # Median filter для мелких дефектов
-        ksize = 3 if strength < 0.5 else 5
-        median = cv2.medianBlur(image, ksize)
+        """Remove only isolated, high-contrast specks; preserve continuous texture."""
+        if strength <= 0.02:
+            return image
 
-        # Blend
-        return cv2.addWeighted(image, 1 - strength, median, strength, 0)
+        gray = cv2.cvtColor(image, cv2.COLOR_RGB2GRAY)
+        median = cv2.medianBlur(gray, 3)
+        residual = cv2.absdiff(gray, median).astype(np.float32)
+        threshold = max(22.0, float(np.percentile(residual, 99.7)))
+        candidates = (residual >= threshold).astype(np.uint8) * 255
+
+        h, w = gray.shape
+        count, labels, stats, _ = cv2.connectedComponentsWithStats(candidates, 8)
+        mask = np.zeros_like(candidates)
+        max_speck_area = max(12, int(h * w * 0.000015))
+        for idx in range(1, count):
+            area = int(stats[idx, cv2.CC_STAT_AREA])
+            cw = int(stats[idx, cv2.CC_STAT_WIDTH])
+            ch = int(stats[idx, cv2.CC_STAT_HEIGHT])
+            if 1 <= area <= max_speck_area and max(cw, ch) <= 18:
+                mask[labels == idx] = 255
+
+        fraction = float(np.count_nonzero(mask)) / float(max(1, h * w))
+        if fraction <= 0.000001 or fraction > 0.002:
+            return image
+
+        mask = cv2.dilate(mask, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3)), 1)
+        repaired = cv2.inpaint(image, mask, 2, cv2.INPAINT_TELEA)
+        mix = min(0.55, float(strength) * 0.6)
+        return cv2.addWeighted(image, 1.0 - mix, repaired, mix, 0)
 
     def manual_inpaint(
         self,
@@ -1799,9 +1939,9 @@ class PhotoAutoAnalyzer:
         bh = np.clip(close - sm, 0, 255)
         dark_score = float(min(1.0, float(np.mean(bh > 12.0)) * 10.0))
 
-        suggested_halftone = (
-            moire_hint > 0.26 or grain_score > 0.38 or vert_band_score > 0.42
-        )
+        # Grain and scan bands are not evidence of a halftone screen. The
+        # frequency-domain reduction is only enabled for a clear periodic pattern.
+        suggested_halftone = moire_hint > 0.34
         suggested_heavy = (
             blur_score > 0.48
             or bright_frac > 0.055
@@ -1844,9 +1984,8 @@ class PhotoAutoAnalyzer:
             config.halftone_moire_reduce = True
         if rep.suggested_heavy:
             config.heavy_damage_restore = True
-            config.scratch_removal_strength = max(
-                float(config.scratch_removal_strength), 0.55
-            )
+            # Do not silently re-enable heuristic scratch repainting here.
+            # A learned damage segmenter is required before this can be automatic.
         if rep.grain_score > 0.32:
             config.denoise_strength = max(float(config.denoise_strength), 0.42)
         if rep.blur_score > 0.42:
@@ -2007,9 +2146,9 @@ class ImageProcessor:
     def _preprocess(self, image: np.ndarray) -> np.ndarray:
         """Препроцессинг"""
         if self.config.archival_max_quality:
-            return self.post_processor.archival_tone_lift(image, clip_limit=2.55)
+            return self.post_processor.archival_tone_lift(image, clip_limit=1.55)
         if self.config.heavy_damage_restore:
-            return self.post_processor.archival_tone_lift(image, clip_limit=2.15)
+            return self.post_processor.archival_tone_lift(image, clip_limit=1.35)
         return image
 
     def _remove_defects(self, image: np.ndarray) -> np.ndarray:
@@ -2030,28 +2169,10 @@ class ImageProcessor:
                 )
                 result = self.defect_remover.reduce_moire_spectral(result, strength=sp_mix)
 
-        if heavy:
-            stripe_mix = min(
-                0.58,
-                0.22 + 0.42 * float(self.config.scratch_removal_strength),
-            )
-            result = self.defect_remover.reduce_vertical_scan_bands(
-                result, strength=stripe_mix
-            )
-
-        if heavy:
-            fill_mix = min(
-                0.88,
-                0.42 + 0.38 * float(self.config.scratch_removal_strength),
-            )
-            result = self.defect_remover.fill_emulsion_loss(result, strength=fill_mix)
-
-        if heavy:
-            stain_mix = min(
-                0.78,
-                0.36 + 0.42 * float(self.config.scratch_removal_strength),
-            )
-            result = self.defect_remover.inpaint_dark_stains(result, strength=stain_mix)
+        # The former automatic bright/dark-region and column-average heuristics
+        # repainted real clothing, flowers, branches and other high-contrast
+        # content on archival prints. Keep them out of the unattended pipeline;
+        # dedicated damage segmentation/inpainting will replace them.
 
         if self.config.scratch_removal_strength > 0:
             result = self.defect_remover.auto_remove_scratches(
@@ -2081,6 +2202,13 @@ class ImageProcessor:
         faces = self.face_detector.detect(image)
 
         if not faces:
+            return image
+
+        # FaceRestorer models must be loaded explicitly before inference.
+        # Previously this loader existed but was never called by the pipeline,
+        # so detected faces could silently pass through unchanged.
+        if not self.face_restorer.load_models():
+            logger.warning("Модели восстановления лиц недоступны; сохраняю оригинальные лица")
             return image
 
         result = image.copy()
@@ -2124,13 +2252,13 @@ class ImageProcessor:
 
     def _get_face_restoration_mode(self, face: FaceInfo) -> FaceRestorationMode:
         """Определить режим восстановления для конкретного лица"""
-        # Для маленьких лиц - CodeFormer (лучше структура)
+        # Avoid blending two generative restorers on uncertain archival faces.
+        # Select one conservative model per face-size band.
         if face.size_category == "small":
-            return FaceRestorationMode.HYBRID_CODEFORMER_BIAS
+            return FaceRestorationMode.CODEFORMER_ONLY
 
-        # Для больших лиц - GFPGAN bias (лучше текстура)
         if face.size_category == "large":
-            return FaceRestorationMode.HYBRID_GFPGAN_BIAS
+            return FaceRestorationMode.GFPGAN_ONLY
 
         # По умолчанию - сбалансированный
         return self.config.face_restoration_mode
@@ -2617,7 +2745,7 @@ class HeritageRestoreApp:
         ctk.CTkLabel(defect_frame, text="Сила удаления царапин:").pack(anchor="w", padx=10)
 
         self.scratch_slider = ctk.CTkSlider(defect_frame, from_=0, to=1)
-        self.scratch_slider.set(0.5)
+        self.scratch_slider.set(0.0)
         self.scratch_slider.pack(fill="x", padx=10, pady=5)
 
         ctk.CTkLabel(defect_frame, text="Шумоподавление:").pack(anchor="w", padx=10)
@@ -2686,7 +2814,7 @@ class HeritageRestoreApp:
             variable=self.gpu_var
         ).pack(anchor="w", padx=10, pady=2)
 
-        self.auto_vision_var = ctk.BooleanVar(value=True)
+        self.auto_vision_var = ctk.BooleanVar(value=False)
         ctk.CTkCheckBox(
             perf_frame,
             text="Автооценка снимка и точечная ретушь (OpenCV)",
@@ -2713,6 +2841,7 @@ class HeritageRestoreApp:
 
     def _update_config(self):
         """Обновление конфигурации из UI"""
+        previous_use_gpu = self.config.use_gpu
         # Face restoration
         mode_map = {
             "hybrid_balanced": FaceRestorationMode.HYBRID_BALANCED,
@@ -2752,6 +2881,12 @@ class HeritageRestoreApp:
         self.config.use_gpu = self.gpu_var.get()
         self.config.archival_max_quality = self.archival_max_var.get()
         self.config.auto_vision_touchup = self.auto_vision_var.get()
+
+        # ImageProcessor components retain their own ONNX session references.
+        # Recreate them when CPU/GPU selection changes so every component asks
+        # ModelManager for a session bound to the selected provider.
+        if self.processor is not None and previous_use_gpu != self.config.use_gpu:
+            self.processor = ImageProcessor(self.config)
 
     # === Обработчики файлов ===
 

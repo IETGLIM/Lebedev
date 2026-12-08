@@ -1984,9 +1984,8 @@ class PhotoAutoAnalyzer:
             config.halftone_moire_reduce = True
         if rep.suggested_heavy:
             config.heavy_damage_restore = True
-            config.scratch_removal_strength = max(
-                float(config.scratch_removal_strength), 0.55
-            )
+            # Do not silently re-enable heuristic scratch repainting here.
+            # A learned damage segmenter is required before this can be automatic.
         if rep.grain_score > 0.32:
             config.denoise_strength = max(float(config.denoise_strength), 0.42)
         if rep.blur_score > 0.42:

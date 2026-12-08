@@ -2173,13 +2173,13 @@ class ImageProcessor:
 
     def _get_face_restoration_mode(self, face: FaceInfo) -> FaceRestorationMode:
         """Определить режим восстановления для конкретного лица"""
-        # Для маленьких лиц - CodeFormer (лучше структура)
+        # Avoid blending two generative restorers on uncertain archival faces.
+        # Select one conservative model per face-size band.
         if face.size_category == "small":
-            return FaceRestorationMode.HYBRID_CODEFORMER_BIAS
+            return FaceRestorationMode.CODEFORMER_ONLY
 
-        # Для больших лиц - GFPGAN bias (лучше текстура)
         if face.size_category == "large":
-            return FaceRestorationMode.HYBRID_GFPGAN_BIAS
+            return FaceRestorationMode.GFPGAN_ONLY
 
         # По умолчанию - сбалансированный
         return self.config.face_restoration_mode

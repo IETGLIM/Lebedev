@@ -1507,63 +1507,134 @@ class DefectRemover:
         extended_lines: bool = False
     ) -> np.ndarray:
         """
-        Conservative line-shaped scratch removal.
+        Conservative scratch detection with side-surface and density checks.
 
-        Unlike the former whole-image morphological-gradient threshold, this
-        detector keeps only narrow, elongated high-contrast candidates. It is
-        intentionally biased toward leaving uncertain texture untouched.
+        The design is informed by the sparse, multi-directional detector in
+        eman003/pixelift (MIT). This OpenCV implementation is adapted for the
+        existing RGB uint8 pipeline and intentionally favours precision over recall.
         """
         if strength <= 0.02:
             return image
 
-        gray = cv2.cvtColor(image, cv2.COLOR_RGB2GRAY)
+        gray = cv2.cvtColor(image, cv2.COLOR_RGB2GRAY).astype(np.float32) / 255.0
         h, w = gray.shape
         min_dim = min(h, w)
-        line_len = max(9, min(61, int(min_dim * 0.018)))
-        if line_len % 2 == 0:
-            line_len += 1
+        t = float(np.clip(strength, 0.0, 1.0))
+        resolution = min(4.0, max(1.0, max(h, w) / 2000.0))
 
-        kernels = [
-            cv2.getStructuringElement(cv2.MORPH_RECT, (line_len, 1)),
-            cv2.getStructuringElement(cv2.MORPH_RECT, (1, line_len)),
-        ]
-        diagonal = np.zeros((line_len, line_len), dtype=np.uint8)
-        cv2.line(diagonal, (0, line_len - 1), (line_len - 1, 0), 1, 1)
-        kernels.append(diagonal)
-        diagonal2 = np.zeros((line_len, line_len), dtype=np.uint8)
-        cv2.line(diagonal2, (0, 0), (line_len - 1, line_len - 1), 1, 1)
-        kernels.append(diagonal2)
+        line_width = max(3, int(round((3.0 + 4.0 * t) * resolution)))
+        if line_width % 2 == 0:
+            line_width += 1
+        line_length = max(4 * line_width, int(17 * resolution))
+        if line_length % 2 == 0:
+            line_length += 1
 
-        response = np.zeros_like(gray, dtype=np.uint8)
-        for kernel in kernels:
-            bright = cv2.morphologyEx(gray, cv2.MORPH_TOPHAT, kernel)
-            dark = cv2.morphologyEx(gray, cv2.MORPH_BLACKHAT, kernel)
-            response = np.maximum(response, np.maximum(bright, dark))
+        square = cv2.getStructuringElement(
+            cv2.MORPH_RECT, (line_width, line_width)
+        )
+        opened = cv2.morphologyEx(gray, cv2.MORPH_OPEN, square)
+        closed = cv2.morphologyEx(gray, cv2.MORPH_CLOSE, square)
 
-        values = response.astype(np.float32)
-        median = float(np.median(values))
-        mad = float(np.median(np.abs(values - median)))
-        threshold = max(12.0, median + (3.8 - 0.8 * min(1.0, strength)) * 1.4826 * mad)
-        candidate = (response >= threshold).astype(np.uint8) * 255
+        angles = (0.0, 22.5, 45.0, 67.5, 90.0, 112.5, 135.0, 157.5)
+        openings = []
+        closings = []
+        side_differences = []
 
-        count, labels, stats, _ = cv2.connectedComponentsWithStats(candidate, 8)
-        mask = np.zeros_like(candidate)
-        min_length = max(9, int(min_dim * (0.012 if extended_lines else 0.016)))
-        max_area = max(80, int(h * w * 0.0012))
-        for idx in range(1, count):
-            x = int(stats[idx, cv2.CC_STAT_LEFT])
-            y = int(stats[idx, cv2.CC_STAT_TOP])
-            cw = int(stats[idx, cv2.CC_STAT_WIDTH])
-            ch = int(stats[idx, cv2.CC_STAT_HEIGHT])
-            area = int(stats[idx, cv2.CC_STAT_AREA])
-            long_side = max(cw, ch)
-            short_side = max(1, min(cw, ch))
-            aspect = long_side / float(short_side)
-            if long_side >= min_length and aspect >= 3.0 and area <= max_area:
-                mask[labels == idx] = 255
+        for angle in angles:
+            kernel_size = line_length + line_width + 2
+            if kernel_size % 2 == 0:
+                kernel_size += 1
+            kernel = np.zeros((kernel_size, kernel_size), dtype=np.uint8)
+            center = kernel_size // 2
+            half = (line_length - 1) / 2.0
+            radians = np.deg2rad(angle)
+            dx = np.cos(radians) * half
+            dy = -np.sin(radians) * half
+            p1 = (int(round(center - dx)), int(round(center - dy)))
+            p2 = (int(round(center + dx)), int(round(center + dy)))
+            cv2.line(kernel, p1, p2, 1, thickness=line_width)
 
-        damaged_fraction = float(np.count_nonzero(mask)) / float(max(1, h * w))
-        if damaged_fraction <= 0.00001 or damaged_fraction > 0.012:
+            openings.append(cv2.morphologyEx(gray, cv2.MORPH_OPEN, kernel))
+            closings.append(cv2.morphologyEx(gray, cv2.MORPH_CLOSE, kernel))
+
+            # A scratch lies on a locally continuous surface: the luminance
+            # on opposite sides of the candidate line should be similar.
+            normal_dx = int(round(line_width * np.sin(radians)))
+            normal_dy = int(round(line_width * np.cos(radians)))
+            transform_plus = np.float32(
+                [[1, 0, normal_dx], [0, 1, normal_dy]]
+            )
+            transform_minus = np.float32(
+                [[1, 0, -normal_dx], [0, 1, -normal_dy]]
+            )
+            plus = cv2.warpAffine(
+                gray, transform_plus, (w, h), flags=cv2.INTER_NEAREST,
+                borderMode=cv2.BORDER_REPLICATE
+            )
+            minus = cv2.warpAffine(
+                gray, transform_minus, (w, h), flags=cv2.INTER_NEAREST,
+                borderMode=cv2.BORDER_REPLICATE
+            )
+            side_differences.append(np.abs(plus - minus))
+
+        opening_stack = np.stack(openings, axis=0)
+        closing_stack = np.stack(closings, axis=0)
+        side_stack = np.stack(side_differences, axis=0)
+        best_opening = np.argmax(opening_stack, axis=0)
+        best_closing = np.argmin(closing_stack, axis=0)
+
+        bright = np.maximum(
+            0.0,
+            np.minimum(gray - opened, np.max(opening_stack, axis=0) - opened)
+        )
+        dark = np.maximum(
+            0.0,
+            np.minimum(closed - gray, closed - np.min(closing_stack, axis=0))
+        )
+        bright_sides = np.take_along_axis(
+            side_stack, best_opening[np.newaxis, :, :], axis=0
+        )[0]
+        dark_sides = np.take_along_axis(
+            side_stack, best_closing[np.newaxis, :, :], axis=0
+        )[0]
+        bright = np.where(bright_sides < 0.5 * bright + 0.02, bright, 0.0)
+        dark = np.where(dark_sides < 0.5 * dark + 0.02, dark, 0.0)
+
+        laplacian = cv2.Laplacian(gray, cv2.CV_32F)
+        noise = float(np.median(np.abs(laplacian))) * 1.4826 / 6.0
+        bright_threshold = max(0.18 - 0.12 * t, (8.0 - 4.0 * t) * noise)
+        # Dark lines are more likely to be real edges (hair, seams, branches),
+        # so they require a higher contrast threshold.
+        dark_threshold = max(0.32 - 0.20 * t, 8.0 * noise)
+
+        strong = (bright > bright_threshold) | (dark > dark_threshold)
+        weak = (bright > bright_threshold * 0.5) | (dark > dark_threshold * 0.5)
+        if not np.any(strong) or not np.any(weak):
+            return image
+
+        count, labels, _, _ = cv2.connectedComponentsWithStats(
+            weak.astype(np.uint8), connectivity=8
+        )
+        strong_labels = np.unique(labels[strong])
+        strong_labels = strong_labels[strong_labels > 0]
+        if strong_labels.size == 0:
+            return image
+        connected_to_strong = np.isin(labels, strong_labels)
+
+        density_size = max(31, min(81, 2 * line_length + 1))
+        if density_size % 2 == 0:
+            density_size += 1
+        density = cv2.boxFilter(
+            connected_to_strong.astype(np.float32),
+            ddepth=-1,
+            ksize=(density_size, density_size),
+            normalize=True,
+            borderType=cv2.BORDER_REPLICATE,
+        )
+        mask = (connected_to_strong & (density <= 0.15)).astype(np.uint8) * 255
+
+        fraction = float(np.count_nonzero(mask)) / float(max(1, h * w))
+        if fraction <= 0.000002 or fraction > 0.01:
             return image
 
         mask = cv2.dilate(
@@ -1571,10 +1642,10 @@ class DefectRemover:
             cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3)),
             iterations=1,
         )
-        radius = max(2, min(7, int(round(2 + 3 * strength))))
+        radius = max(2, min(9, int(round(line_width / 2.0)) + 1))
         repaired = cv2.inpaint(image, mask, radius, cv2.INPAINT_TELEA)
-        mix = min(0.42, float(strength) * 0.65)
-        return cv2.addWeighted(image, 1.0 - mix, repaired, mix, 0)
+        blend = min(0.42, t * 0.65)
+        return cv2.addWeighted(image, 1.0 - blend, repaired, blend, 0)
 
     def remove_dust_and_spots(
         self,

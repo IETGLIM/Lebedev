@@ -150,7 +150,7 @@ class ProcessingConfig:
     sr_model: str = "RealESRGAN_x2plus"
 
     # Defect removal
-    scratch_removal_strength: float = 0.5
+    scratch_removal_strength: float = 0.0
     denoise_strength: float = 0.3
     # Рваные края, кракелюр, крупные «белые дыры», сильное зерно (как старые снимки)
     heavy_damage_restore: bool = False
@@ -183,7 +183,9 @@ class ProcessingConfig:
         self.halftone_moire_reduce = False
         self.archival_max_quality = True
         # Conservative defaults: avoid broad heuristic repainting on family archives.
-        self.scratch_removal_strength = 0.32
+        # Do not let an unvalidated heuristic repaint family-photo detail.
+        # Enable scratch removal only after the dedicated learned detector is integrated.
+        self.scratch_removal_strength = 0.0
         self.denoise_strength = 0.22
         self.face_restoration_mode = FaceRestorationMode.CODEFORMER_ONLY
         self.face_restoration_strength = 0.48
@@ -2744,7 +2746,7 @@ class HeritageRestoreApp:
         ctk.CTkLabel(defect_frame, text="Сила удаления царапин:").pack(anchor="w", padx=10)
 
         self.scratch_slider = ctk.CTkSlider(defect_frame, from_=0, to=1)
-        self.scratch_slider.set(0.5)
+        self.scratch_slider.set(0.0)
         self.scratch_slider.pack(fill="x", padx=10, pady=5)
 
         ctk.CTkLabel(defect_frame, text="Шумоподавление:").pack(anchor="w", padx=10)

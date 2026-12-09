@@ -3,15 +3,11 @@
 # Requirements
 # ============================================================
 #
-# Установка: pip install -r requirements.txt
+# Установка: python -m pip install -r requirements.txt
 #
-# Примечание: Для GPU ускорения установите соответствующую
-# версию onnxruntime-gpu вместо onnxruntime.
+# Примечание: Для GPU ускорения используйте совместимую версию
+# onnxruntime-gpu вместо onnxruntime (не устанавливайте обе).
 #
-# ============================================================
-
-# ============================================================
-# ОСНОВНЫЕ ЗАВИСИМОСТИ
 # ============================================================
 
 # GUI Framework
@@ -19,19 +15,16 @@ customtkinter>=5.2.0
 Pillow>=10.0.0
 
 # Image Processing
-opencv-python>=4.8.0
+# contrib-пакет включает основной OpenCV и дополнительные модули.
+# Не устанавливайте opencv-python одновременно с ним.
 opencv-contrib-python>=4.8.0
 numpy>=1.24.0
 
 # ONNX Runtime (CPU версия)
 onnxruntime>=1.16.0
 
-# Для GPU ускорения раскомментируйте:
-# onnxruntime-gpu>=1.16.0
-
-# ============================================================
-# ДОПОЛНИТЕЛЬНЫЕ ЗАВИСИМОСТИ
-# ============================================================
+# Для GPU ускорения замените onnxruntime на onnxruntime-gpu
+# подходящей версии, согласованной с CUDA/cuDNN в системе.
 
 # PyInstaller для сборки
 pyinstaller>=6.0.0
@@ -39,53 +32,3 @@ pyinstaller>=6.0.0
 # Тестирование (опционально)
 # pytest>=7.0.0
 # pytest-cov>=4.0.0
-
-# ============================================================
-# ЗАМЕТКИ ПО УСТАНОВКЕ
-# ============================================================
-#
-# 1. Базовая установка:
-#    pip install -r requirements.txt
-#
-# 2. С GPU поддержкой (CUDA 11.x):
-#    pip install -r requirements.txt
-#    pip uninstall onnxruntime
-#    pip install onnxruntime-gpu
-#
-# 3. С GPU поддержкой (CUDA 12.x):
-#    pip install -r requirements.txt
-#    pip uninstall onnxruntime
-#    pip install onnxruntime-gpu --extra-index-url https://aiinfra.pkgs.visualstudio.com/PublicPackages/_packaging/onnxruntime-cuda-12/pypi/simple/
-#
-# 4. Для разработчиков:
-#    pip install -r requirements.txt
-#    pip install pre-commit black flake8 mypy
-#
-# ============================================================
-# МОДЕЛИ (требуется отдельная загрузка)
-# ============================================================
-#
-# Модели должны быть загружены в директорию models/:
-#
-# models/
-# ├── gfpgan/
-# │   └── GFPGAN_1.4.onnx
-# ├── codeformer/
-# │   └── codeformer.onnx
-# ├── ddcolor/
-# │   └── ddcolor.onnx
-# ├── realesrgan/
-# │   ├── RealESRGAN_x2plus.onnx
-# │   └── RealESRGAN_x4plus.onnx
-# └── detection/
-#     ├── scrfd_10g.onnx
-#     └── 2d106det.onnx
-#
-# Ссылки для загрузки моделей:
-# - GFPGAN: https://github.com/TencentARC/GFPGAN
-# - CodeFormer: https://github.com/sczhou/CodeFormer
-# - DDColor: https://github.com/piddnad/DDColor
-# - Real-ESRGAN: https://github.com/xinntao/Real-ESRGAN
-# - SCRFD: https://github.com/deepinsight/insightface/tree/master/python-package
-#
-# ============================================================

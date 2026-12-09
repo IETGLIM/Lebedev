@@ -54,14 +54,20 @@ shift
 goto :parse_args
 :end_parse
 
-REM Очистка если требуется
+REM Очистка только генерируемых каталогов.
+REM Не удаляйте *.spec: это исходные файлы конфигурации сборки.
 if %CLEAN_BUILD%==1 (
     echo %YELLOW%Очистка предыдущей сборки...%RESET%
     if exist %BUILD_DIR% rmdir /s /q %BUILD_DIR%
     if exist %DIST_DIR% rmdir /s /q %DIST_DIR%
-    if exist *.spec del /q *.spec
     echo %GREEN%Очистка завершена.%RESET%
     echo.
+)
+
+REM Проверка основного скрипта
+if not exist "%MAIN_SCRIPT%" (
+    echo %RED%Ошибка: не найден %MAIN_SCRIPT%.%RESET%
+    exit /b 1
 )
 
 REM Проверка Python
@@ -77,7 +83,8 @@ echo %YELLOW%Проверка PyInstaller...%RESET%
 python -c "import PyInstaller" >nul 2>&1
 if errorlevel 1 (
     echo %YELLOW%PyInstaller не найден. Установка...%RESET%
-    pip install pyinstaller
+    python -m pip install pyinstaller
+    if errorlevel 1 exit /b 1
 )
 
 REM Проверка основных зависимостей
@@ -85,12 +92,13 @@ echo %YELLOW%Проверка зависимостей...%RESET%
 python -c "import cv2, numpy, PIL, customtkinter" >nul 2>&1
 if errorlevel 1 (
     echo %YELLOW%Некоторые зависимости отсутствуют. Установка...%RESET%
-    pip install -r requirements.txt
+    python -m pip install -r requirements.txt
+    if errorlevel 1 exit /b 1
 )
 
 REM Создание директорий
-if not exist %BUILD_DIR% mkdir %BUILD_DIR%
-if not exist %DIST_DIR% mkdir %DIST_DIR%
+if not exist "%BUILD_DIR%" mkdir "%BUILD_DIR%"
+if not exist "%DIST_DIR%" mkdir "%DIST_DIR%"
 
 REM Формирование аргументов PyInstaller
 set PYINSTALL_ARGS=--name %APP_NAME%_v%APP_VERSION%
@@ -111,8 +119,8 @@ if %DEV_MODE%==0 (
 )
 
 REM Иконка если есть
-if exist %ICON_FILE% (
-    set PYINSTALL_ARGS=%PYINSTALL_ARGS% --icon %ICON_FILE%
+if exist "%ICON_FILE%" (
+    set PYINSTALL_ARGS=%PYINSTALL_ARGS% --icon "%ICON_FILE%"
 )
 
 REM Добавление данных
@@ -140,8 +148,6 @@ set PYINSTALL_ARGS=%PYINSTALL_ARGS% --hidden-import PIL.Image
 
 REM Скрытый импорт для CustomTkinter
 set PYINSTALL_ARGS=%PYINSTALL_ARGS% --hidden-import customtkinter
-
-REM Увеличение рекурсии для сложных проектов
 set PYINSTALL_ARGS=%PYINSTALL_ARGS% --recursive-copy-metadata customtkinter
 
 REM Основной скрипт
@@ -152,8 +158,7 @@ echo %YELLOW%Запуск PyInstaller...%RESET%
 echo Аргументы: %PYINSTALL_ARGS%
 echo.
 
-REM Запуск сборки
-pyinstaller %PYINSTALL_ARGS%
+python -m PyInstaller %PYINSTALL_ARGS%
 
 if errorlevel 1 (
     echo.
@@ -175,17 +180,13 @@ REM Создание дистрибутива
 if %ONE_FILE%==0 (
     echo %YELLOW%Создание дистрибутива...%RESET%
 
-    REM Копирование моделей
     if exist models (
         xcopy /e /i /y models %DIST_DIR%\%APP_NAME%_v%APP_VERSION%\models >nul
     )
-
-    REM Копирование конфигурации
     if exist config (
         xcopy /e /i /y config %DIST_DIR%\%APP_NAME%_v%APP_VERSION%\config >nul
     )
 
-    REM Создание архива
     if exist "C:\Program Files\7-Zip\7z.exe" (
         "C:\Program Files\7-Zip\7z.exe" a -tzip %DIST_DIR%\%APP_NAME%_v%APP_VERSION%.zip %DIST_DIR%\%APP_NAME%_v%APP_VERSION%\ >nul
         echo %GREEN%Архив создан: %DIST_DIR%\%APP_NAME%_v%APP_VERSION%.zip%RESET%

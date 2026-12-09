@@ -1073,13 +1073,30 @@ class Colorizer:
         return normalized[np.newaxis, np.newaxis, ...]
 
     def _process_output(self, output: np.ndarray, original: np.ndarray) -> np.ndarray:
-        """Обработка выхода модели: ab от сети + L из исходного снимка (OpenCV LAB)."""
+        """Обработка DDColor: обрезать добавленный при letterbox паддинг до resize."""
+        if output.ndim != 4 or output.shape[0] < 1 or output.shape[1] < 2:
+            raise ValueError(f"Неожиданная форма выхода DDColor: {output.shape}")
+
         ab = np.transpose(output[0], (1, 2, 0))
-        ab = (ab * 0.5 + 0.5) * 255 - 128
+        if ab.shape[2] != 2:
+            raise ValueError(f"DDColor должен вернуть 2 канала ab, получено: {ab.shape}")
+
+        ab = (ab.astype(np.float32) * 0.5 + 0.5) * 255.0 - 128.0
 
         h, w = original.shape[:2]
-        ab = cv2.resize(ab, (w, h))
-        ab_cv = np.clip(ab.astype(np.float32) + 128.0, 0, 255)
+        out_h, out_w = ab.shape[:2]
+
+        # _prepare_input вписывает изображение в квадрат и добавляет паддинг
+        # справа/снизу. Раньше весь квадрат растягивался на исходный кадр,
+        # из-за чего чёрная область паддинга превращалась в ложные цвета.
+        # Обрезаем её в масштабе выхода модели, сохраняя исходные пропорции.
+        long_side = max(h, w)
+        content_h = max(1, min(out_h, int(round(out_h * h / long_side))))
+        content_w = max(1, min(out_w, int(round(out_w * w / long_side))))
+        ab = ab[:content_h, :content_w]
+
+        ab = cv2.resize(ab, (w, h), interpolation=cv2.INTER_LINEAR)
+        ab_cv = np.clip(ab + 128.0, 0, 255)
 
         if len(original.shape) == 3:
             src = original

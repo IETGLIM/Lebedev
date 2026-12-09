@@ -158,7 +158,7 @@ echo %YELLOW%Запуск PyInstaller...%RESET%
 echo Аргументы: %PYINSTALL_ARGS%
 echo.
 
-pyinstaller %PYINSTALL_ARGS%
+python -m PyInstaller %PYINSTALL_ARGS%
 
 if errorlevel 1 (
     echo.
